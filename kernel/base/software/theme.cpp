@@ -19,7 +19,7 @@ extern "C" int c_ata_write_sector(uint32_t, const uint8_t*);
 extern "C" int c_ata_read_sector(uint32_t, uint8_t*);
 extern int user_get_active(); extern void user_select_idx(int);
 static bool thm_loaded = false;
-static void theme_save_disk() {
+void theme_save_disk() {
     uint8_t s[512] = {'H','X','T','2',(uint8_t)t_mode,(uint8_t)c_wp,(uint8_t)c_win,(uint8_t)c_tb,(uint8_t)c_sm,(uint8_t)c_cls,(uint8_t)c_max,(uint8_t)c_cur,(uint8_t)alpha_pct,(uint8_t)scale_pct,(uint8_t)user_get_active()};
     for (int i=0; i<16; i++) s[16+i] = (uint8_t)cname[i];
     c_ata_write_sector(120, s);

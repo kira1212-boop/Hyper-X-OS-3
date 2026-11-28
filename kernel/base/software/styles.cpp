@@ -1,3 +1,5 @@
+extern void theme_save_disk(void);
+extern void taskbar_next_grad(void); extern void taskbar_next_size(void);
 #include <stdint.h>
 extern void font_draw_text(uint32_t*,uint32_t,uint32_t,uint32_t,int32_t,int32_t,const char*,uint32_t);
 extern void wallpaper_next_theme(void);
@@ -22,7 +24,7 @@ bool styles_on_click(int32_t cx, int32_t cy, int32_t wx, int32_t wy) {
         if (ry >= 76 && ry <= 100)  { wallpaper_next_theme(); return true; }
         if (ry >= 108 && ry <= 132) { wallpaper_toggle_logo(); return true; }
         if (ry >= 140 && ry <= 164) { wallpaper_next_icon_color(); return true; }
-        if (ry >= 172 && ry <= 196) { taskbar_next_pos(); return true; }
+        if (ry >= 172 && ry <= 196) { taskbar_next_pos(); theme_save_disk(); return true; }
         if (ry >= 204 && ry <= 228) { win_cidx = (win_cidx + 1) & 3; return true; }
         if (ry >= 236 && ry <= 274) {
             if (dragged_wp >= 0) { wallpaper_set_id(dragged_wp); dragged_wp = -1; }
