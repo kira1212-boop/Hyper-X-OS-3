@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Hyper X OS 3.00 & HyperROOT — Official Downloads</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #070b14; color: #e2e8f0; }
+  .hero { max-width: 860px; margin: 60px auto; padding: 32px; background: #0f172a; border: 1px solid #1e293b; border-radius: 16px; box-shadow: 0 20px 50px rgba(0,0,0,0.6); }
+  h1 { margin-top: 0; font-size: 2.4rem; background: linear-gradient(90deg, #38bdf8, #22c55e); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 18px; margin-top: 28px; }
+  .card { background: #1e293b; padding: 20px; border-radius: 12px; border: 1px solid #334155; }
+  .btn { display: inline-block; margin-top: 12px; padding: 10px 18px; background: #22c55e; color: #052e16; font-weight: 700; text-decoration: none; border-radius: 8px; }
+  .btn.blue { background: #38bdf8; color: #082f49; }
+  code { background: #020617; padding: 3px 6px; border-radius: 4px; color: #38bdf8; }
+</style>
+</head>
+<body>
+<div class="hero">
+  <h1>Hyper X OS 3.00 &amp; HyperROOT</h1>
+  <p>32-bit x86 Hobby Operating System with 3-Layer Assembly/C/C++ Multi-Layout Keyboard, Persistent ATA Storage, Hyper-C Compiler, and Lightweight WebKit Browser.</p>
+  <div class="grid">
+    <div class="card">
+      <h3>Hyper X OS 3.00 (Live + Install ISO)</h3>
+      <p>Bootable x86 ISO with GUI, glossy 3D icons, multi-layout keyboard (US/UK/FR/DE), JSON/MP4 shell, and disk installer.</p>
+      <a class="btn" href="downloads/hxos3.iso" download>Download hxos3.iso</a>
+    </div>
+    <div class="card">
+      <h3>HyperROOT Browser (.deb)</h3>
+      <p>Lightweight Linux browser with WebKitGTK, PHP/Perl search backend, and offline reader.</p>
+      <a class="btn blue" href="downloads/hyperroot_0.10_amd64.deb" download>Download .deb (amd64)</a>
+    </div>
+  </div>
+  <p style="margin-top:28px; font-size:0.9rem; color:#94a3b8;">Quick QEMU Boot: <code>qemu-system-i386 -m 128M -cdrom hxos3.iso -hda disk.img</code></p>
+</div>
+</body>
+</html>

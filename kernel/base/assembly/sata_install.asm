@@ -1,0 +1,20 @@
+bits 32
+section .data
+align 16
+global hx_hex_mbr_template
+hx_hex_mbr_template:
+    db 0xEB, 0x3C, 0x90, 0x48, 0x58, 0x46, 0x53, 0x33, 0x2E, 0x30, 0x00
+    times (0x1BE - ($ - hx_hex_mbr_template)) db 0x00
+    db 0x80, 0x00, 0x02, 0x00, 0x7F, 0xFE, 0xFF, 0xFF
+    dd 0x00000800, 0x00100000
+    times (0x1FE - ($ - hx_hex_mbr_template)) db 0x00
+    dw 0xAA55
+global hx_hex_superblock
+hx_hex_superblock:
+    dd 0x53465848, 0x00030000, 0x00000800, 0x00000801
+    times (512 - ($ - hx_hex_superblock)) db 0x00
+section .text
+global asm_sata_get_bar5
+asm_sata_get_bar5:
+    xor eax, eax
+    ret
