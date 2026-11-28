@@ -158,7 +158,7 @@ static const char* wm_title(int32_t app) {
     if (app == 30) return "HYPER X STUDIO IDE";
     if (app == 31) return "HYPER-JVM 32 [JAVA / DIGITAL.JAR]";
     if (app == 32) return "PATTERNS [BIN / HEX CUBES]";
-    if (app == 33) return "HYPERBROWSE 1.0 [DOOMGENERIC]";
+    if (app == 33) return "NETSURF 3.11 [E1000] 1.0 [DOOMGENERIC]";
     if (app == 7) return "INSTALL HYPERNT 3.00";
     if (app == 15) return "USERS & LOGON";
     if (app == 18) return "NETWORK [E1000]";

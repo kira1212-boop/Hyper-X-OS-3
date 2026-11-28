@@ -29,7 +29,7 @@ int32_t taskbar_is_dnd(void){return dnd_mode;}
 static const char* TABS[4] = {"GAMES", "DEV", "SYS", "APPS"};
 static const char* ITEMS[4][6] = {
     {"ClassiCube (MC)", "HyperCraft Voxel", "Retro Arcade", "Doom 3D", "Flying Warfare", "Temple Oracle"},
-    {"HyperC (.HC)", "HX-QEMU VM", "HyperIDE", "HyperCC C/C++", "HyperBrowse", "Terminal"},
+    {"HyperC (.HC)", "HX-QEMU VM", "HyperIDE", "HyperCC C/C++", "NetSurf Web", "Terminal"},
     {"System Settings", "Display Manager", "Control Panel", "Task Manager", "System Info", "User Accounts"},
     {"File Manager", "Notepad", "Paint Studio", "Sound Maker", "Clock & Calendar", "Network Mgr"}
 };

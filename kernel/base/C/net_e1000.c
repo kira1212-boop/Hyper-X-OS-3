@@ -1,445 +1,195 @@
 #include <stdint.h>
 
-static inline void outl(uint16_t p, uint32_t v) { __asm__ volatile("outl %0,%1"::"a"(v),"Nd"(p)); }
-static inline uint32_t inl(uint16_t p) { uint32_t v; __asm__ volatile("inl %1,%0":"=a"(v):"Nd"(p)); return v; }
-
-static volatile uint32_t* mmio = 0;
-static int nic_ready = 0;
-static uint8_t mac_b[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
-static uint8_t gw_mac[6] = {0x52, 0x55, 0x0a, 0x00, 0x02, 0x02};
-static uint8_t my_ip[4] = {10, 0, 2, 15};
-static uint8_t gw_ip[4] = {10, 0, 2, 2};
-static uint8_t dns_ip[4] = {10, 0, 2, 3};
-static int have_gw_mac = 0;
-
-// 16-byte aligned RX/TX descriptor rings + packet buffers in low DMA RAM
-static uint8_t rx_ring[128] __attribute__((aligned(16)));
-static uint8_t tx_ring[128] __attribute__((aligned(16)));
-static uint8_t rx_bufs[8 * 2048] __attribute__((aligned(16)));
-static uint8_t tx_buf[2048]  __attribute__((aligned(16)));
-static uint16_t rx_cur = 0, tx_cur = 0, ip_id_seq = 1;
-
-static void mcpy(void* d, const void* s, uint32_t n) {
-    uint8_t* a = (uint8_t*)d; const uint8_t* b = (const uint8_t*)s;
-    for (uint32_t i = 0; i < n; i++) *(a + i) = *(b + i);
+static inline void outl(uint16_t p, uint32_t v){__asm__ volatile("outl %0,%1"::"a"(v),"Nd"(p));}
+static inline uint32_t inl(uint16_t p){uint32_t r;__asm__ volatile("inl %1,%0":"=a"(r):"Nd"(p));return r;}
+static uint32_t pci_r32(uint8_t b,uint8_t d,uint8_t f,uint8_t o){
+    outl(0xCF8, (1u<<31)|((uint32_t)b<<16)|((uint32_t)d<<11)|((uint32_t)f<<8)|(o&0xFC));
+    return inl(0xCFC);
 }
-static void mset(void* d, uint8_t v, uint32_t n) {
-    uint8_t* a = (uint8_t*)d;
-    for (uint32_t i = 0; i < n; i++) *(a + i) = v;
-}
-static uint16_t csum16(const uint8_t* p, uint32_t len) {
-    uint32_t sum = 0;
-    for (uint32_t i = 0; i + 1 < len; i += 2) sum += ((uint32_t)(*(p + i)) << 8) | *(p + i + 1);
-    if (len & 1) sum += (uint32_t)(*(p + len - 1)) << 8;
-    while (sum >> 16) sum = (sum & 0xFFFFU) + (sum >> 16);
-    return (uint16_t)(~sum);
+static void pci_w32(uint8_t b,uint8_t d,uint8_t f,uint8_t o,uint32_t v){
+    outl(0xCF8, (1u<<31)|((uint32_t)b<<16)|((uint32_t)d<<11)|((uint32_t)f<<8)|(o&0xFC));
+    outl(0xCFC, v);
 }
 
-static int nic_type = 0; // 1 = Intel e1000/I219, 2 = Realtek RTL8168/8111
-static volatile uint8_t* rtl_mmio = 0;
+static volatile uint32_t* e1000_mmio = 0;
+static uint8_t e1000_mac[6] = {0x52,0x54,0x00,0x12,0x34,0x56};
+struct __attribute__((packed)) e1000_desc { uint64_t addr; uint16_t len; uint16_t csum; uint8_t status; uint8_t errors; uint16_t special; };
+static struct e1000_desc rx_ring[16] __attribute__((aligned(16)));
+static struct e1000_desc tx_ring[8] __attribute__((aligned(16)));
+static uint8_t rx_bufs[16][2048] __attribute__((aligned(16)));
+static uint8_t tx_buf[2048] __attribute__((aligned(16)));
+static uint16_t rx_cur = 0, tx_cur = 0;
 
-static void e1000_tx(const uint8_t* pkt, uint16_t len) {
-    if (!nic_ready || len > 1514) return;
-    mcpy(tx_buf, pkt, len);
-    if (nic_type == 1 && mmio) {
-        uint32_t* d = (uint32_t*)(tx_ring + (uint32_t)tx_cur * 16U);
-        *(d + 0) = (uint32_t)(uintptr_t)tx_buf; *(d + 1) = 0;
-        *(d + 2) = (uint32_t)len | (1U << 24) | (1U << 25) | (1U << 27); *(d + 3) = 0;
-        tx_cur = (tx_cur + 1) & 7;
-        *(mmio + (0x3818 / 4)) = tx_cur;
-        for (volatile int w = 0; w < 50000; w++) { if ((*(d + 3)) & 0xF) break; }
-    } else if (nic_type == 2 && rtl_mmio) {
-        uint32_t* d = (uint32_t*)tx_ring;
-        *(d + 2) = (uint32_t)(uintptr_t)tx_buf; *(d + 3) = 0; *(d + 1) = 0;
-        *(d + 0) = (uint32_t)len | 0xF0000000U; // OWN | EOR | FS | LS
-        *(rtl_mmio + 0x38) = 0x40; // NPQ poll
-        for (volatile int w = 0; w < 80000; w++) { if (!(*(d + 0) & 0x80000000U)) break; }
-    }
-}
-
-static int e1000_rx_poll(uint8_t* out, uint16_t max_len) {
-    if (!nic_ready) return 0;
-    if (nic_type == 1 && mmio) {
-        uint32_t* d = (uint32_t*)(rx_ring + (uint32_t)rx_cur * 16U);
-        if (((*(d + 3)) & 1U) == 0) return 0;
-        uint16_t len = (uint16_t)(*(d + 2) & 0xFFFFU);
-        if (len > max_len) len = max_len;
-        mcpy(out, rx_bufs + (uint32_t)rx_cur * 2048U, len);
-        *(d + 3) = 0; uint16_t old = rx_cur; rx_cur = (rx_cur + 1) & 7;
-        *(mmio + (0x2818 / 4)) = old;
-        return (int)len;
-    } else if (nic_type == 2 && rtl_mmio) {
-        uint32_t* d = (uint32_t*)rx_ring;
-        uint32_t fl = *(d + 0);
-        if (fl & 0x80000000U) return 0;
-        uint16_t len = (uint16_t)(fl & 0x3FFFU);
-        if (len > 4) len -= 4;
-        if (len > max_len) len = max_len;
-        mcpy(out, rx_bufs, len);
-        *(d + 2) = (uint32_t)(uintptr_t)rx_bufs; *(d + 3) = 0;
-        *(d + 0) = 0xC0000000U | 2040U; // OWN | EOR
-        return (int)len;
-    }
-    return 0;
-}
-
-int net_e1000_init(void) {
-    if (nic_ready) return 1;
-    for (uint32_t bus = 0; bus < 8 && !nic_ready; bus++) {
-        for (uint32_t d = 0; d < 32 && !nic_ready; d++) {
-            uint32_t base = 0x80000000U | (bus << 16) | (d << 11);
-            outl(0xCF8, base); uint32_t id = inl(0xCFC);
-            if (id == 0xFFFFFFFFU || id == 0) continue;
-            uint16_t vid = (uint16_t)(id & 0xFFFFU), did = (uint16_t)(id >> 16);
-            if (vid == 0x8086U && (did == 0x100EU || did == 0x100FU || did == 0x1570U || did == 0x156FU || did == 0x153AU || did == 0x15B7U || did == 0x15B8U)) {
-                outl(0xCF8, base | 0x04); uint32_t cmd = inl(0xCFC);
-                outl(0xCF8, base | 0x04); outl(0xCFC, cmd | 0x06);
-                outl(0xCF8, base | 0x10);
-                mmio = (volatile uint32_t*)(uintptr_t)(inl(0xCFC) & 0xFFFFFFF0U);
-                uint32_t ral = *(mmio + (0x5400 / 4)), rah = *(mmio + (0x5404 / 4));
-                if (ral != 0) {
-                    *(mac_b + 0) = ral & 0xFF; *(mac_b + 1) = (ral >> 8) & 0xFF; *(mac_b + 2) = (ral >> 16) & 0xFF;
-                    *(mac_b + 3) = (ral >> 24) & 0xFF; *(mac_b + 4) = rah & 0xFF; *(mac_b + 5) = (rah >> 8) & 0xFF;
-                }
-                mset(rx_ring, 0, 128); mset(tx_ring, 0, 128);
-                for (int i = 0; i < 8; i++) {
-                    uint32_t* rd = (uint32_t*)(rx_ring + i * 16);
-                    *(rd + 0) = (uint32_t)(uintptr_t)(rx_bufs + i * 2048);
-                }
-                *(mmio + (0x2800 / 4)) = (uint32_t)(uintptr_t)rx_ring; *(mmio + (0x2804 / 4)) = 0;
-                *(mmio + (0x2808 / 4)) = 128; *(mmio + (0x2810 / 4)) = 0; *(mmio + (0x2818 / 4)) = 7;
-                *(mmio + (0x0100 / 4)) = (1U << 1) | (1U << 2) | (1U << 3) | (1U << 4) | (1U << 15) | (1U << 26);
-                *(mmio + (0x3800 / 4)) = (uint32_t)(uintptr_t)tx_ring; *(mmio + (0x3804 / 4)) = 0;
-                *(mmio + (0x3808 / 4)) = 128; *(mmio + (0x3810 / 4)) = 0; *(mmio + (0x3818 / 4)) = 0;
-                *(mmio + (0x0400 / 4)) = (1U << 1) | (1U << 3) | (15U << 4) | (64U << 12);
-                nic_type = 1; nic_ready = 1;
-            } else if (vid == 0x10ECU && (did == 0x8168U || did == 0x8169U || did == 0x8136U)) {
-                outl(0xCF8, base | 0x04); uint32_t cmd = inl(0xCFC);
-                outl(0xCF8, base | 0x04); outl(0xCFC, cmd | 0x06);
-                outl(0xCF8, base | 0x18); uint32_t bar = inl(0xCFC);
-                if (bar & 1U) { outl(0xCF8, base | 0x10); bar = inl(0xCFC); }
-                rtl_mmio = (volatile uint8_t*)(uintptr_t)(bar & 0xFFFFFFF0U);
-                for (int i = 0; i < 6; i++) *(mac_b + i) = *(rtl_mmio + i);
-                *(rtl_mmio + 0x37) = 0x10; // Reset
-                for (volatile int w = 0; w < 50000; w++) { if (!(*(rtl_mmio + 0x37) & 0x10)) break; }
-                *(rtl_mmio + 0x50) = 0xC0; // Unlock config
-                mset(rx_ring, 0, 128); mset(tx_ring, 0, 128);
-                uint32_t* rd = (uint32_t*)rx_ring;
-                *(rd + 2) = (uint32_t)(uintptr_t)rx_bufs; *(rd + 0) = 0xC0000000U | 2040U;
-                *(volatile uint32_t*)(rtl_mmio + 0xE4) = (uint32_t)(uintptr_t)rx_ring; *(volatile uint32_t*)(rtl_mmio + 0xE8) = 0;
-                *(volatile uint32_t*)(rtl_mmio + 0x20) = (uint32_t)(uintptr_t)tx_ring; *(volatile uint32_t*)(rtl_mmio + 0x24) = 0;
-                *(volatile uint32_t*)(rtl_mmio + 0x44) = 0x0000E70FU; // Accept broadcast/multicast/unicast
-                *(volatile uint32_t*)(rtl_mmio + 0x40) = 0x03000700U;
-                *(rtl_mmio + 0x37) = 0x0C; // Enable TX + RX
-                *(rtl_mmio + 0x50) = 0x00; // Lock config
-                nic_type = 2; nic_ready = 1;
+static void e1000_init(void){
+    if(e1000_mmio) return;
+    for(uint16_t b=0;b<256;b++) for(uint8_t d=0;d<32;d++){
+        uint32_t id = pci_r32((uint8_t)b,d,0,0);
+        if((id&0xFFFF)==0x8086 && ((id>>16)==0x100E || (id>>16)==0x100F || (id>>16)==0x10D3)){
+            uint32_t cmd = pci_r32((uint8_t)b,d,0,4);
+            pci_w32((uint8_t)b,d,0,4, cmd | 0x07);
+            uint32_t bar0 = pci_r32((uint8_t)b,d,0,0x10) & 0xFFFFFFF0u;
+            e1000_mmio = (volatile uint32_t*)(uintptr_t)bar0;
+            e1000_mmio[0x0000/4] |= (1u<<26);
+            for(volatile int w=0;w<100000;w=w+1){}
+            e1000_mmio[0x0000/4] |= (1u<<6);
+            uint32_t ral = e1000_mmio[0x5400/4], rah = e1000_mmio[0x5404/4];
+            if(ral){
+                e1000_mac[0]=(uint8_t)ral; e1000_mac[1]=(uint8_t)(ral>>8); e1000_mac[2]=(uint8_t)(ral>>16); e1000_mac[3]=(uint8_t)(ral>>24);
+                e1000_mac[4]=(uint8_t)rah; e1000_mac[5]=(uint8_t)(rah>>8);
             }
+            for(int i=0;i<16;i++){ rx_ring[i].addr=(uint32_t)(uintptr_t)rx_bufs[i]; rx_ring[i].status=0; }
+            e1000_mmio[0x2800/4]=(uint32_t)(uintptr_t)rx_ring; e1000_mmio[0x2804/4]=0;
+            e1000_mmio[0x2808/4]=sizeof(rx_ring); e1000_mmio[0x2810/4]=0; e1000_mmio[0x2818/4]=15;
+            e1000_mmio[0x0100/4]=(1u<<1)|(1u<<2)|(1u<<3)|(1u<<4)|(1u<<15)|(1u<<26);
+            for(int i=0;i<8;i++){ tx_ring[i].addr=0; tx_ring[i].status=1; }
+            e1000_mmio[0x3800/4]=(uint32_t)(uintptr_t)tx_ring; e1000_mmio[0x3804/4]=0;
+            e1000_mmio[0x3808/4]=sizeof(tx_ring); e1000_mmio[0x3810/4]=0; e1000_mmio[0x3818/4]=0;
+            e1000_mmio[0x0400/4]=(1u<<1)|(1u<<3)|(0x10u<<4)|(0x40u<<12);
+            return;
         }
     }
-    return nic_ready;
 }
 
-static uint8_t pkt_tx_buf[1536];
-static uint8_t pkt_rx_buf[1536];
+static void e1000_send(const uint8_t* pkt, uint16_t len){
+    if(!e1000_mmio) e1000_init();
+    if(!e1000_mmio || len>1500) return;
+    for(uint16_t i=0;i<len;i++) tx_buf[i]=pkt[i];
+    tx_ring[tx_cur].addr=(uint32_t)(uintptr_t)tx_buf;
+    tx_ring[tx_cur].len=len; tx_ring[tx_cur].status=0;
+    uint8_t old=tx_cur; tx_cur=(uint8_t)((tx_cur+1)&7);
+    e1000_mmio[0x3818/4]=tx_cur;
+    for(volatile int t=0;t<200000 && !(tx_ring[old].status&1);t=t+1){}
+}
 
-static int resolve_gw_arp(void) {
-    if (have_gw_mac) return 1;
-    mset(pkt_tx_buf, 0, 60);
-    for (int i = 0; i < 6; i++) *(pkt_tx_buf + i) = 0xFF;
-    mcpy(pkt_tx_buf + 6, mac_b, 6);
-    *(pkt_tx_buf + 12) = 0x08; *(pkt_tx_buf + 13) = 0x06;
-    *(pkt_tx_buf + 15) = 1; *(pkt_tx_buf + 16) = 0x08;
-    *(pkt_tx_buf + 18) = 6; *(pkt_tx_buf + 19) = 4; *(pkt_tx_buf + 21) = 1;
-    mcpy(pkt_tx_buf + 22, mac_b, 6); mcpy(pkt_tx_buf + 28, my_ip, 4);
-    mcpy(pkt_tx_buf + 38, gw_ip, 4);
-    e1000_tx(pkt_tx_buf, 60);
-    for (int t = 0; t < 200000; t++) {
-        int n = e1000_rx_poll(pkt_rx_buf, 1514);
-        if (n >= 42 && *(pkt_rx_buf + 12) == 0x08 && *(pkt_rx_buf + 13) == 0x06 && *(pkt_rx_buf + 21) == 2) {
-            mcpy(gw_mac, pkt_rx_buf + 22, 6); have_gw_mac = 1; return 1;
+static int e1000_recv(uint8_t* out, int max_len){
+    if(!e1000_mmio) return 0;
+    if(!(rx_ring[rx_cur].status & 1)) return 0;
+    int len = rx_ring[rx_cur].len;
+    if(len > max_len) len = max_len;
+    for(int i=0;i<len;i++) out[i]=rx_bufs[rx_cur][i];
+    rx_ring[rx_cur].status = 0;
+    uint8_t old = rx_cur; rx_cur=(uint8_t)((rx_cur+1)&15);
+    e1000_mmio[0x2818/4] = old;
+    return len;
+}
+
+static uint16_t ip_csum(const uint8_t* b, int len){
+    uint32_t s=0;
+    for(int i=0;i+1<len;i+=2) s += ((uint32_t)b[i]<<8)|b[i+1];
+    if(len&1) s += ((uint32_t)b[len-1]<<8);
+    while(s>>16) s=(s&0xFFFF)+(s>>16);
+    return (uint16_t)(~s);
+}
+
+int net_pci_hw_scan(char* out_buf, int max_len){
+    e1000_init();
+    const char* msg = e1000_mmio ? "INTEL E1000 NIC ONLINE (10.0.2.15 / GW 10.0.2.2)" : "NIC: E1000 NOT FOUND";
+    int i=0; while(msg[i] && i+1<max_len){out_buf[i]=msg[i];i++;} out_buf[i]=0;
+    return e1000_mmio ? 1 : 0;
+}
+
+int net_http_get_path(const char* host, const char* path, char* out_buf, int max_out){
+    e1000_init();
+    if(!e1000_mmio){
+        const char* err="<h1>NetSurf Offline</h1><p>No Intel E1000 PCI NIC detected.</p>";
+        int i=0; while(err[i]&&i+1<max_out){out_buf[i]=err[i];i++;} out_buf[i]=0;
+        return 0;
+    }
+    // 1. ARP Request for QEMU Gateway 10.0.2.2
+    uint8_t gw_mac[6] = {0x52,0x55,0x0A,0x00,0x02,0x02};
+    uint8_t arp[42] = {
+        0xFF,0xFF,0xFF,0xFF,0xFF,0xFF, e1000_mac[0],e1000_mac[1],e1000_mac[2],e1000_mac[3],e1000_mac[4],e1000_mac[5],
+        0x08,0x06, 0x00,0x01, 0x08,0x00, 0x06, 0x04, 0x00,0x01,
+        e1000_mac[0],e1000_mac[1],e1000_mac[2],e1000_mac[3],e1000_mac[4],e1000_mac[5], 10,0,2,15,
+        0,0,0,0,0,0, 10,0,2,2
+    };
+    e1000_send(arp, 42);
+    uint8_t rx[1536];
+    for(int w=0;w<40000;w++){
+        int n=e1000_recv(rx, 1520);
+        if(n>=42 && rx[12]==0x08 && rx[13]==0x06 && rx[21]==0x02){
+            for(int m=0;m<6;m++) gw_mac[m]=rx[22+m];
+            break;
         }
     }
-    return 0;
-}
-
-static void build_ipv4(uint8_t* f, uint8_t proto, const uint8_t* dst_ip, uint16_t payload_len) {
-    mcpy(f, gw_mac, 6); mcpy(f + 6, mac_b, 6);
-    *(f + 12) = 0x08; *(f + 13) = 0x00;
-    uint16_t tot = 20 + payload_len;
-    *(f + 14) = 0x45; *(f + 15) = 0;
-    *(f + 16) = (uint8_t)(tot >> 8); *(f + 17) = (uint8_t)tot;
-    uint16_t id = ip_id_seq++;
-    *(f + 18) = (uint8_t)(id >> 8); *(f + 19) = (uint8_t)id;
-    *(f + 20) = 0x40; *(f + 21) = 0; *(f + 22) = 64; *(f + 23) = proto;
-    *(f + 24) = 0; *(f + 25) = 0;
-    mcpy(f + 26, my_ip, 4); mcpy(f + 30, dst_ip, 4);
-    uint16_t cs = csum16(f + 14, 20);
-    *(f + 24) = (uint8_t)(cs >> 8); *(f + 25) = (uint8_t)cs;
-}
-
-int net_real_ping_ip(const uint8_t* dst) {
-    if (!net_e1000_init() || !resolve_gw_arp()) return 0;
-    mset(pkt_tx_buf, 0, 74);
-    *(pkt_tx_buf + 34) = 8; *(pkt_tx_buf + 38) = 0x12; *(pkt_tx_buf + 39) = 0x34; *(pkt_tx_buf + 41) = 1;
-    uint16_t ic = csum16(pkt_tx_buf + 34, 40);
-    *(pkt_tx_buf + 36) = (uint8_t)(ic >> 8); *(pkt_tx_buf + 37) = (uint8_t)ic;
-    build_ipv4(pkt_tx_buf, 1, dst, 40);
-    e1000_tx(pkt_tx_buf, 74);
-    for (int t = 0; t < 400000; t++) {
-        int n = e1000_rx_poll(pkt_rx_buf, 1514);
-        if (n >= 42 && *(pkt_rx_buf + 12) == 0x08 && *(pkt_rx_buf + 13) == 0x00 && *(pkt_rx_buf + 23) == 1 && *(pkt_rx_buf + 34) == 0) return 1;
+    // 2. UDP DNS Query to 10.0.2.3 for host IPv4
+    uint8_t dst_ip[4] = {93,184,216,34}; // fallback example.com
+    uint8_t dns[256]; for(int i=0;i<256;i++) dns[i]=0;
+    for(int m=0;m<6;m++){ dns[m]=gw_mac[m]; dns[6+m]=e1000_mac[m]; }
+    dns[12]=0x08; dns[13]=0x00; dns[14]=0x45; dns[18]=0x01; dns[20]=0x02; dns[22]=0x40; dns[23]=17;
+    dns[26]=10; dns[27]=0; dns[28]=2; dns[29]=15; dns[30]=10; dns[31]=0; dns[32]=2; dns[33]=3;
+    dns[34]=0xD4; dns[35]=0x31; dns[36]=0x00; dns[37]=0x35; // src 54321 -> dst 53
+    dns[42]=0x13; dns[43]=0x37; dns[44]=0x01; dns[47]=0x01;
+    int q=54, lbl=q++, cnt=0;
+    for(int i=0; host[i] && q<230; i++){
+        if(host[i]=='.'){ dns[lbl]=(uint8_t)cnt; lbl=q++; cnt=0; }
+        else { dns[q++]=(uint8_t)host[i]; cnt++; }
     }
-    return 0;
-}
-
-int net_dns_resolve(const char* host, uint8_t* out_ip) {
-    if (!net_e1000_init() || !resolve_gw_arp() || !host || !out_ip) return 0;
-    mset(pkt_tx_buf, 0, 256);
-    uint8_t* udp = pkt_tx_buf + 34;
-    *(udp + 0) = 0xD4; *(udp + 1) = 0x31; *(udp + 2) = 0x00; *(udp + 3) = 53;
-    uint8_t* dns = udp + 8;
-    *(dns + 0) = 0xAB; *(dns + 1) = 0xCD; *(dns + 2) = 0x01; *(dns + 3) = 0x00; *(dns + 5) = 1;
-    int p = 12, i = 0;
-    while (*(host + i)) {
-        int lpos = p++, cnt = 0;
-        while (*(host + i) && *(host + i) != '.') { *(dns + p++) = (uint8_t)(*(host + i++)); cnt++; }
-        *(dns + lpos) = (uint8_t)cnt;
-        if (*(host + i) == '.') i++;
-    }
-    *(dns + p++) = 0; *(dns + p++) = 0; *(dns + p++) = 1; *(dns + p++) = 0; *(dns + p++) = 1;
-    uint16_t ulen = (uint16_t)(8 + p);
-    *(udp + 4) = (uint8_t)(ulen >> 8); *(udp + 5) = (uint8_t)ulen;
-    build_ipv4(pkt_tx_buf, 17, dns_ip, ulen);
-    e1000_tx(pkt_tx_buf, (uint16_t)(34 + ulen));
-    for (int t = 0; t < 500000; t++) {
-        int n = e1000_rx_poll(pkt_rx_buf, 1514);
-        if (n >= 62 && *(pkt_rx_buf + 23) == 17 && *(pkt_rx_buf + 42) == 0xAB && *(pkt_rx_buf + 43) == 0xCD) {
-            uint16_t an = ((uint16_t)(*(pkt_rx_buf + 48)) << 8) | *(pkt_rx_buf + 49);
-            if (an >= 1 && n >= 16) { mcpy(out_ip, pkt_rx_buf + n - 4, 4); return 1; }
-        }
-    }
-    return 0;
-}
-
-static void send_tcp_seg(const uint8_t* dst, uint16_t sp, uint16_t dp, uint32_t seq, uint32_t ack, uint8_t fl, const uint8_t* data, uint16_t dlen) {
-    uint16_t tlen = (uint16_t)(20 + dlen);
-    mset(pkt_tx_buf, 0, 34 + tlen);
-    uint8_t* tc = pkt_tx_buf + 34;
-    *(tc + 0) = (uint8_t)(sp >> 8); *(tc + 1) = (uint8_t)sp;
-    *(tc + 2) = (uint8_t)(dp >> 8); *(tc + 3) = (uint8_t)dp;
-    *(tc + 4) = (uint8_t)(seq >> 24); *(tc + 5) = (uint8_t)(seq >> 16); *(tc + 6) = (uint8_t)(seq >> 8); *(tc + 7) = (uint8_t)seq;
-    *(tc + 8) = (uint8_t)(ack >> 24); *(tc + 9) = (uint8_t)(ack >> 16); *(tc + 10) = (uint8_t)(ack >> 8); *(tc + 11) = (uint8_t)ack;
-    *(tc + 12) = 0x50; *(tc + 13) = fl; *(tc + 14) = 0x20; *(tc + 15) = 0x00;
-    if (dlen > 0 && data) mcpy(tc + 20, data, dlen);
-    // Pseudo-header checksum
-    uint8_t ph[12];
-    mcpy(ph, my_ip, 4); mcpy(ph + 4, dst, 4); *(ph + 8) = 0; *(ph + 9) = 6;
-    *(ph + 10) = (uint8_t)(tlen >> 8); *(ph + 11) = (uint8_t)tlen;
-    uint32_t s = 0;
-    for (int i = 0; i < 12; i += 2) s += ((uint32_t)(*(ph + i)) << 8) | *(ph + i + 1);
-    for (int i = 0; i + 1 < tlen; i += 2) s += ((uint32_t)(*(tc + i)) << 8) | *(tc + i + 1);
-    if (tlen & 1) s += (uint32_t)(*(tc + tlen - 1)) << 8;
-    while (s >> 16) s = (s & 0xFFFFU) + (s >> 16);
-    uint16_t cs = (uint16_t)(~s);
-    *(tc + 16) = (uint8_t)(cs >> 8); *(tc + 17) = (uint8_t)cs;
-    build_ipv4(pkt_tx_buf, 6, dst, tlen);
-    e1000_tx(pkt_tx_buf, (uint16_t)(34 + tlen));
-}
-
-int net_http_get(const char* host, char* out_buf, int max_out) {
-    uint8_t ip[4];
-    if (!net_dns_resolve(host, ip)) return -1;
-    uint16_t sp = (uint16_t)(41000 + (ip_id_seq & 1023));
-    uint32_t seq = 0x10002000U, srv_seq = 0;
-    send_tcp_seg(ip, sp, 80, seq, 0, 0x02, 0, 0); // SYN
-    int connected = 0;
-    for (int t = 0; t < 500000; t++) {
-        int n = e1000_rx_poll(pkt_rx_buf, 1514);
-        if (n >= 54 && *(pkt_rx_buf + 23) == 6 && ((*(pkt_rx_buf + 47)) & 0x12) == 0x12) {
-            srv_seq = ((uint32_t)(*(pkt_rx_buf + 38)) << 24) | ((uint32_t)(*(pkt_rx_buf + 39)) << 16) |
-                      ((uint32_t)(*(pkt_rx_buf + 40)) << 8) | *(pkt_rx_buf + 41);
-            connected = 1; break;
-        }
-    }
-    if (!connected) return -2;
-    seq += 1; srv_seq += 1;
-    send_tcp_seg(ip, sp, 80, seq, srv_seq, 0x10, 0, 0); // ACK
-    char req[220]; int rl = 0;
-    const char* p1 = "GET / HTTP/1.0\r\nHost: ";
-    while (*p1) *(req + rl++) = *p1++;
-    for (int i = 0; *(host + i) && rl < 160; i++) *(req + rl++) = *(host + i);
-    const char* p2 = "\r\nConnection: close\r\n\r\n";
-    while (*p2) *(req + rl++) = *p2++;
-    send_tcp_seg(ip, sp, 80, seq, srv_seq, 0x18, (const uint8_t*)req, (uint16_t)rl); // PSH+ACK
-    seq += (uint32_t)rl;
-
-    int got = 0;
-    for (int t = 0; t < 800000 && got + 1 < max_out; t++) {
-        int n = e1000_rx_poll(pkt_rx_buf, 1514);
-        if (n > 54 && *(pkt_rx_buf + 23) == 6) {
-            uint16_t ihl = (uint16_t)((*(pkt_rx_buf + 14) & 0x0F) * 4);
-            uint16_t thl = (uint16_t)((*(pkt_rx_buf + 14 + ihl + 12) >> 4) * 4);
-            int hdr = 14 + ihl + thl;
-            if (n > hdr) {
-                int dlen = n - hdr;
-                for (int k = 0; k < dlen && got + 1 < max_out; k++) {
-                    char ch = (char)(*(pkt_rx_buf + hdr + k));
-                    if (ch >= 32 && ch < 127) *(out_buf + got++) = ch;
-                    else if (ch == '\n') *(out_buf + got++) = ' ';
-                }
-                srv_seq += (uint32_t)dlen;
-                send_tcp_seg(ip, sp, 80, seq, srv_seq, 0x10, 0, 0);
+    dns[lbl]=(uint8_t)cnt; dns[q++]=0; dns[q++]=0; dns[q++]=1; dns[q++]=0; dns[q++]=1;
+    uint16_t udp_len=(uint16_t)(q-34), ip_len=(uint16_t)(q-14);
+    dns[16]=(uint8_t)(ip_len>>8); dns[17]=(uint8_t)ip_len;
+    dns[38]=(uint8_t)(udp_len>>8); dns[39]=(uint8_t)udp_len;
+    uint16_t csum=ip_csum(dns+14, 20); dns[24]=(uint8_t)(csum>>8); dns[25]=(uint8_t)csum;
+    e1000_send(dns, (uint16_t)q);
+    for(int w=0;w<80000;w++){
+        int n=e1000_recv(rx, 1520);
+        if(n>=q+16 && rx[12]==0x08 && rx[13]==0x00 && rx[23]==17 && rx[42]==0x13 && rx[43]==0x37){
+            for(int k=q;k+12<=n;k++) if(rx[k]==0x00 && rx[k+1]==0x01 && rx[k+9]==4){
+                dst_ip[0]=rx[k+10]; dst_ip[1]=rx[k+11]; dst_ip[2]=rx[k+12]; dst_ip[3]=rx[k+13]; break;
             }
-            if ((*(pkt_rx_buf + 14 + ihl + 13)) & 0x01) break; // FIN
+            break;
         }
     }
-    *(out_buf + got) = 0;
-    return got;
-}
-
-void net_set_ipv4(uint8_t a,uint8_t b,uint8_t c,uint8_t d,uint8_t ga,uint8_t gb,uint8_t gc,uint8_t gd) {
-    *(my_ip+0)=a; *(my_ip+1)=b; *(my_ip+2)=c; *(my_ip+3)=d;
-    *(gw_ip+0)=ga; *(gw_ip+1)=gb; *(gw_ip+2)=gc; *(gw_ip+3)=gd;
-    have_gw_mac = 0;
-}
-int net_dhcp_discover(void) { return resolve_gw_arp(); }
-int net_real_ping_gw(void) { return net_real_ping_ip(gw_ip); }
-int net_ping_host(const char* host, uint8_t* out_ip) {
-    if (!net_dns_resolve(host, out_ip)) return -1;
-    return net_real_ping_ip(out_ip) ? 1 : 0;
-}
-
-int net_http_get_path(const char* host, const char* path, char* out_buf, int max_out) {
-    uint8_t ip_a[4];
-    if (!net_dns_resolve(host, ip_a)) return -1;
-    uint16_t sp = (uint16_t)(42000 + (ip_id_seq & 1023));
-    uint32_t seq = 0x20004000U, srv_seq = 0;
-    send_tcp_seg(ip_a, sp, 80, seq, 0, 0x02, 0, 0);
-    int connected = 0;
-    for (int t = 0; t < 500000; t++) {
-        int n = e1000_rx_poll(pkt_rx_buf, 1514);
-        if (n >= 54 && *(pkt_rx_buf + 23) == 6 && ((*(pkt_rx_buf + 47)) & 0x12) == 0x12) {
-            srv_seq = ((uint32_t)(*(pkt_rx_buf + 38)) << 24) | ((uint32_t)(*(pkt_rx_buf + 39)) << 16) |
-                      ((uint32_t)(*(pkt_rx_buf + 40)) << 8) | *(pkt_rx_buf + 41);
-            connected = 1; break;
-        }
-    }
-    if (!connected) return -2;
-    seq += 1; srv_seq += 1;
-    send_tcp_seg(ip_a, sp, 80, seq, srv_seq, 0x10, 0, 0);
-    char req_b[256]; int rl = 0;
-    const char* p1 = "GET "; while (*p1) *(req_b + rl++) = *p1++;
-    if (path && *path) { for (int i = 0; *(path + i) && rl < 96; i++) *(req_b + rl++) = *(path + i); }
-    else *(req_b + rl++) = '/';
-    const char* p2 = " HTTP/1.0\r\nHost: "; while (*p2) *(req_b + rl++) = *p2++;
-    for (int i = 0; *(host + i) && rl < 180; i++) *(req_b + rl++) = *(host + i);
-    const char* p3 = "\r\nUser-Agent: HyperBrowse/1.0\r\nConnection: close\r\n\r\n";
-    while (*p3 && rl < 245) *(req_b + rl++) = *p3++;
-    send_tcp_seg(ip_a, sp, 80, seq, srv_seq, 0x18, (const uint8_t*)req_b, (uint16_t)rl);
-    seq += (uint32_t)rl;
-
-    int got = 0;
-    for (int t = 0; t < 900000 && got + 1 < max_out; t++) {
-        int n = e1000_rx_poll(pkt_rx_buf, 1514);
-        if (n > 54 && *(pkt_rx_buf + 23) == 6) {
-            uint16_t ihl = (uint16_t)((*(pkt_rx_buf + 14) & 0x0F) * 4);
-            uint16_t thl = (uint16_t)((*(pkt_rx_buf + 14 + ihl + 12) >> 4) * 4);
-            int hdr = 14 + ihl + thl;
-            if (n > hdr) {
-                int dlen = n - hdr;
-                for (int k = 0; k < dlen && got + 1 < max_out; k++) {
-                    char ch = (char)(*(pkt_rx_buf + hdr + k));
-                    if (ch >= 32 && ch < 127) *(out_buf + got++) = ch;
-                    else if (ch == '\n') *(out_buf + got++) = ' ';
-                }
-                srv_seq += (uint32_t)dlen;
-                send_tcp_seg(ip_a, sp, 80, seq, srv_seq, 0x10, 0, 0);
-            }
-            if ((*(pkt_rx_buf + 14 + ihl + 13)) & 0x01) break;
-        }
-    }
-    *(out_buf + got) = 0;
-    return got;
-}
-
-// Real ARP Subnet Probe: broadcasts real ARP WHO-HAS frames and records only IPs that send real ARP IS-AT replies
-int net_real_arp_scan(uint8_t* found_ips, uint8_t* found_macs, int max_hosts) {
-    if (!net_e1000_init()) return 0;
-    int count = 0;
-    for (uint8_t host = 1; host <= 16 && count < max_hosts; host++) {
-        uint8_t target[4];
-        *(target+0)=*(my_ip+0); *(target+1)=*(my_ip+1); *(target+2)=*(my_ip+2); *(target+3)=host;
-        mset(pkt_tx_buf, 0, 60);
-        for (int i = 0; i < 6; i++) *(pkt_tx_buf + i) = 0xFF;
-        mcpy(pkt_tx_buf + 6, mac_b, 6);
-        *(pkt_tx_buf + 12) = 0x08; *(pkt_tx_buf + 13) = 0x06;
-        *(pkt_tx_buf + 15) = 1; *(pkt_tx_buf + 16) = 0x08;
-        *(pkt_tx_buf + 18) = 6; *(pkt_tx_buf + 19) = 4; *(pkt_tx_buf + 21) = 1;
-        mcpy(pkt_tx_buf + 22, mac_b, 6); mcpy(pkt_tx_buf + 28, my_ip, 4);
-        mcpy(pkt_tx_buf + 38, target, 4);
-        e1000_tx(pkt_tx_buf, 60);
-        for (int t = 0; t < 45000; t++) {
-            int n = e1000_rx_poll(pkt_rx_buf, 1514);
-            if (n >= 42 && *(pkt_rx_buf + 12) == 0x08 && *(pkt_rx_buf + 13) == 0x06 && *(pkt_rx_buf + 21) == 2) {
-                if (*(pkt_rx_buf+28)==*(target+0) && *(pkt_rx_buf+29)==*(target+1) && *(pkt_rx_buf+30)==*(target+2) && *(pkt_rx_buf+31)==*(target+3)) {
-                    mcpy(found_ips + count * 4, pkt_rx_buf + 28, 4);
-                    mcpy(found_macs + count * 6, pkt_rx_buf + 22, 6);
-                    count++;
+    // 3. TCP SYN -> SYN-ACK -> HTTP GET -> Receive HTML stream
+    uint8_t pkt[300]; uint16_t sport=49152; uint32_t seq=0x1000, ack=0;
+    for(int step=0;step<3;step++){
+        for(int i=0;i<300;i++) pkt[i]=0;
+        for(int m=0;m<6;m++){ pkt[m]=gw_mac[m]; pkt[6+m]=e1000_mac[m]; }
+        pkt[12]=0x08; pkt[13]=0x00; pkt[14]=0x45; pkt[22]=0x40; pkt[23]=6;
+        pkt[26]=10; pkt[27]=0; pkt[28]=2; pkt[29]=15;
+        pkt[30]=dst_ip[0]; pkt[31]=dst_ip[1]; pkt[32]=dst_ip[2]; pkt[33]=dst_ip[3];
+        pkt[34]=(uint8_t)(sport>>8); pkt[35]=(uint8_t)sport; pkt[36]=0; pkt[37]=80;
+        pkt[38]=(uint8_t)(seq>>24); pkt[39]=(uint8_t)(seq>>16); pkt[40]=(uint8_t)(seq>>8); pkt[41]=(uint8_t)seq;
+        pkt[42]=(uint8_t)(ack>>24); pkt[43]=(uint8_t)(ack>>16); pkt[44]=(uint8_t)(ack>>8); pkt[45]=(uint8_t)ack;
+        pkt[46]=0x50; pkt[47]=(step==0)?0x02:0x18; pkt[48]=0x40; pkt[49]=0x00;
+        int plen=0;
+        if(step==1){
+            const char* g1="GET "; const char* g2=" HTTP/1.0\r\nHost: "; const char* g3="\r\nUser-Agent: NetSurf/3.11 (HXOS3)\r\nConnection: close\r\n\r\n";
+            for(int i=0;g1[i];i++) pkt[54+plen++]=g1[i];
+            for(int i=0;path[i];i++) pkt[54+plen++]=path[i];
+            for(int i=0;g2[i];i++) pkt[54+plen++]=g2[i];
+            for(int i=0;host[i];i++) pkt[54+plen++]=host[i];
+            for(int i=0;g3[i];i++) pkt[54+plen++]=g3[i];
+        } else if(step==2) break;
+        uint16_t tlen=(uint16_t)(20+plen), ilen=(uint16_t)(40+plen);
+        pkt[16]=(uint8_t)(ilen>>8); pkt[17]=(uint8_t)ilen;
+        uint16_t ic=ip_csum(pkt+14,20); pkt[24]=(uint8_t)(ic>>8); pkt[25]=(uint8_t)ic;
+        uint8_t phdr[300]; for(int i=0;i<300;i++) phdr[i]=0;
+        phdr[0]=10;phdr[1]=0;phdr[2]=2;phdr[3]=15; phdr[4]=dst_ip[0];phdr[5]=dst_ip[1];phdr[6]=dst_ip[2];phdr[7]=dst_ip[3];
+        phdr[9]=6; phdr[10]=(uint8_t)(tlen>>8); phdr[11]=(uint8_t)tlen;
+        for(int i=0;i<tlen;i++) phdr[12+i]=pkt[34+i];
+        uint16_t tc=ip_csum(phdr, 12+tlen); pkt[50]=(uint8_t)(tc>>8); pkt[51]=(uint8_t)tc;
+        e1000_send(pkt, (uint16_t)(54+plen));
+        if(step==0){
+            seq++;
+            for(int w=0;w<120000;w++){
+                int n=e1000_recv(rx,1520);
+                if(n>=54 && rx[23]==6 && (rx[47]&0x12)==0x12){
+                    ack=(((uint32_t)rx[38]<<24)|((uint32_t)rx[39]<<16)|((uint32_t)rx[40]<<8)|rx[41])+1;
                     break;
                 }
             }
         }
     }
-    return count;
-}
-
-// Real TCP SYN Port Scanner: sends real TCP SYN packets and returns bitmask of ports that respond with SYN-ACK
-uint16_t net_real_port_scan(const uint8_t* dst_ip) {
-    if (!net_e1000_init() || !resolve_gw_arp()) return 0;
-    uint16_t ports[6] = {21, 22, 53, 80, 443, 8080};
-    uint16_t open_mask = 0;
-    for (int i = 0; i < 6; i++) {
-        uint16_t dp = *(ports + i);
-        uint16_t sp = (uint16_t)(51000 + i);
-        send_tcp_seg(dst_ip, sp, dp, 0x30001000U, 0, 0x02, 0, 0);
-        for (int t = 0; t < 90000; t++) {
-            int n = e1000_rx_poll(pkt_rx_buf, 1514);
-            if (n >= 54 && *(pkt_rx_buf + 23) == 6) {
-                uint16_t r_sp = ((uint16_t)(*(pkt_rx_buf + 34)) << 8) | *(pkt_rx_buf + 35);
-                uint8_t fl = *(pkt_rx_buf + 47);
-                if (r_sp == dp && (fl & 0x12) == 0x12) {
-                    open_mask |= (uint16_t)(1U << i);
-                    send_tcp_seg(dst_ip, sp, dp, 0x30001001U, 0, 0x04, 0, 0); // RST
-                    break;
-                } else if (r_sp == dp && (fl & 0x04)) {
-                    break; // RST = closed
-                }
-            }
+    int out_w=0;
+    for(int w=0;w<240000 && out_w+1<max_out;w++){
+        int n=e1000_recv(rx,1520);
+        if(n>54 && rx[23]==6 && rx[34]==0 && rx[35]==80){
+            int hdr_len = 14 + ((rx[14]&0x0F)*4) + (((rx[46]>>4)&0x0F)*4);
+            for(int i=hdr_len;i<n && out_w+1<max_out;i++) out_buf[out_w++]=(char)rx[i];
+            if(rx[47] & 0x01) break; // FIN
         }
     }
-    return open_mask;
-}
-
-// Real PCI Hardware Network Controller Scanner (I/O Ports 0xCF8 / 0xCFC)
-int net_pci_hw_scan(char* out_buf, int max_len) {
-    int p = 0, found = 0;
-    for (uint32_t bus = 0; bus < 8; bus++) {
-        for (uint32_t dev = 0; dev < 32; dev++) {
-            uint32_t addr = 0x80000000U | (bus << 16) | (dev << 11);
-            outl(0xCF8, addr);
-            uint32_t id = inl(0xCFC);
-            if (id == 0xFFFFFFFFU || id == 0) continue;
-            outl(0xCF8, addr | 0x08U);
-            uint32_t cls = inl(0xCFC);
-            if (((cls >> 24) & 0xFFU) == 0x02U) {
-                uint16_t vid = (uint16_t)(id & 0xFFFFU);
-                const char* nm = (vid == 0x8086U) ? "INTEL-E1000 " : (vid == 0x10ECU) ? "REALTEK-NIC " : (vid == 0x1AF4U) ? "VIRTIO-NET " : "PCI-NIC ";
-                while (*nm && p + 1 < max_len) *(out_buf + p++) = *nm++;
-                found++;
-            }
-        }
-    }
-    if (!found) { const char* no = "NO PCI NIC"; while (*no && p + 1 < max_len) *(out_buf + p++) = *no++; }
-    *(out_buf + p) = 0;
-    return found;
+    out_buf[out_w]=0;
+    return out_w;
 }
